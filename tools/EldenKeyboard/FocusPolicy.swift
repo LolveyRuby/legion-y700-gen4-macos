@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Called only for devices advertising a keyboard HID collection.
+func isExternalKeyboard(transport: String, product: String, vendor: Int, device: Int) -> Bool {
+    // The touch injector itself advertises a USB keyboard.
+    if (vendor == 0x1af4 && device == 0x4b42) || product == "Elden Virtual Keyboard" { return false }
+    if vendor == 0x22d9 && device == 0x3869 { return true } // detachable cover
+    let bus = transport.lowercased()
+    return bus.hasPrefix("bluetooth") || bus == "usb" || bus == "ble"
+}
+
 // Auto-opened windows follow focus. A manually opened keyboard stays pinned,
 // and a dismissed one stays down until focus moves to a different control.
 struct FocusPolicy<Element: Equatable> {

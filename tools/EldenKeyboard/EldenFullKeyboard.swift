@@ -2098,6 +2098,28 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     private var autoEnabled: Bool {
         model.prefs.auto
     }
+    // Observe device membership only. Never open the keyboard or read keystrokes.
+    private let keyboards = IOHIDManagerCreate(kCFAllocatorDefault, 0)
+    private var externalConnected = false
+
+    private func refreshKeyboards() {
+        let devices = IOHIDManagerCopyDevices(keyboards) as? Set<IOHIDDevice> ?? []
+        let connected = devices.contains { device in
+            func property(_ key: String) -> Any? { IOHIDDeviceGetProperty(device, key as CFString) }
+            return isExternalKeyboard(transport: property("Transport") as? String ?? "",
+                                      product: property("Product") as? String ?? "",
+                                      vendor: property("VendorID") as? Int ?? 0,
+                                      device: property("ProductID") as? Int ?? 0)
+        }
+        guard connected != externalConnected else { return }
+        externalConnected = connected
+        if CommandLine.arguments.contains("--input-status") {
+            UserDefaults.standard.set(connected, forKey: "ExternalKeyboardConnected")
+        }
+        if connected && focus.reset() == .hide { hidePanel() }
+        NSLog("[EldenKeyboard] External keyboard connected=%d", connected ? 1 : 0)
+    }
+
     private var focus = FocusPolicy<AXUIElement>()
     private var focusTimer: Timer?
     private var checking = false
@@ -2128,6 +2150,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startFocusChecks() {
+        IOHIDManagerSetDeviceMatching(keyboards, ["DeviceUsagePage": 1, "DeviceUsage": 6] as CFDictionary)
+        IOHIDManagerScheduleWithRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+        if CommandLine.arguments.contains("--input-status") {
+            UserDefaults.standard.set(false, forKey: "ExternalKeyboardConnected")
+        }
+        refreshKeyboards()
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             center.addObserver(self, selector: #selector(pauseFocus), name: name, object: nil)
@@ -2146,7 +2174,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkFocus() {
-        guard !checking, !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
+        guard !sleeping, !screenLocked else { return }
+        refreshKeyboards()
+        guard !checking, autoEnabled || panel.isVisible else { return }
         let allowed = AXIsProcessTrusted()
         if trusted != allowed {
             trusted = allowed
@@ -2160,7 +2190,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             }
             NSLog("[EldenKeyboard] AutoShow AX=%d", allowed ? 1 : 0)
         }
-        guard allowed, !Self.isLoginWindowOrLockedSession(),
+        guard allowed, !externalConnected || panel.isVisible, !Self.isLoginWindowOrLockedSession(),
               let app = NSWorkspace.shared.frontmostApplication else { return }
         if target != app {
             target = app
@@ -2198,7 +2228,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
                     self.lastEditor = editor
                     self.model.clear()
                 }
-                guard self.autoEnabled else { return }
+                guard self.autoEnabled, !self.externalConnected else { return }
                 switch self.focus.update(editor, visible: self.panel.isVisible) {
                 case .show: self.showPanel()
                 case .hide: self.hidePanel()
@@ -2260,7 +2290,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
             setSecure(true)
             showLockPill()
         } else {
-            if focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(), arguments: CommandLine.arguments) == .show {
+            if (!externalConnected || CommandLine.arguments.contains("--show")) &&
+                focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(), arguments: CommandLine.arguments) == .show {
                 showPanel()
             }
             checkFocus()
@@ -2320,8 +2351,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
         settings?.orderOut(nil)
         setSecure(true)
         showLockPill()
-        // Automatically bring up keyboard on lock screen so user can type password immediately
-        if !panel.isVisible {
+        // The lock-screen pill remains available for manual input.
+        refreshKeyboards()
+        if !externalConnected && !panel.isVisible {
             openedForLock = true
             showPanel()
         }
@@ -2338,6 +2370,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        IOHIDManagerUnscheduleFromRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         focusTimer?.invalidate()
         canvas.cleanup()
     }

@@ -18,11 +18,22 @@ struct TypingTests {
             precondition(f.update(nil, visible: true) == .none)
             precondition(f.update(nil, visible: true) == .hide)
         }
+        for bus in ["Bluetooth", "Bluetooth Low Energy", "USB"] {
+            precondition(isExternalKeyboard(transport: bus, product: "Keyboard", vendor: 1, device: 2))
+        }
+        precondition(!isExternalKeyboard(transport: "USB", product: "", vendor: 0x1af4, device: 0x4b42))
+        precondition(!isExternalKeyboard(transport: "SPMI", product: "Buttons", vendor: 0, device: 0))
+        precondition(isExternalKeyboard(transport: "Virtual", product: "", vendor: 0x22d9, device: 0x3869))
+        var external = FocusPolicy<Int>()
+        precondition(external.update(1, visible: false) == .show)
+        precondition(external.reset() == .hide)
+        precondition(external.update(1, visible: false) == .show)
         var pinned = FocusPolicy<Int>()
         precondition(pinned.launch(auto: true, trusted: true, arguments: ["--show"]) == .show)
         precondition(pinned.update(1, visible: true) == .none)
         precondition(pinned.update(nil, visible: true) == .none)
         precondition(pinned.update(nil, visible: true) == .none)
+        precondition(pinned.reset() == .none)
         var fallback = FocusPolicy<Int>()
         precondition(fallback.launch(auto: true, trusted: false, arguments: []) == .show)
         precondition(fallback.update(nil, visible: true) == .none)
