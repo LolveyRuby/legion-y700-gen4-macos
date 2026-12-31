@@ -67,7 +67,7 @@ static int spawn_unlock_ctl_in_session(uid_t uid, const char *cmd) {
 #define os_log_info(...) ((void)0)
 #define quick_wake_window(...) ((void)0)
 C
-sed -n '/^#define kDeferWatchdogMs/p; /^static bool ack_matches(/,/^}/p; /^static uint64_t gHandoffSeq/,/^}/p; /^static void \*power_sleep_worker(/,/^}/p; /^static void \*sleep_display_now_legacy(/,/^}/p' "$src"
+sed -n '/^#define kHandoffTimeoutMs/p; /^#define kDeferWatchdogMs/p; /^static bool ack_matches(/,/^}/p; /^static uint64_t gHandoffSeq/,/^}/p; /^static void \*power_sleep_worker(/,/^}/p; /^static void \*sleep_display_now_legacy(/,/^}/p' "$src"
 cat <<'C'
 static uint64_t replay(uint64_t ready, uint64_t cancel, bool owner, int result) {
   gHandoffSeq = 0;
@@ -87,8 +87,12 @@ int main(void) {
   for (unsigned i = 0; i < sizeof(delays)/sizeof(*delays); ++i) {
     unsigned t = delays[i];
     uint64_t ack = replay(t, UINT64_MAX, true, EX_TEMPFAIL);
-    assert(ack >= t + 20 && ack < t + 35);
+    assert(ack >= t + 20 && ack < t + (t >= kHandoffTimeoutMs ? 70 : 35));
   }
+  loginAt = 6300;
+  assert(replay(5100, UINT64_MAX, true, EX_TEMPFAIL) >= loginAt + 20);
+  assert(!replay(5100, 6000, true, EX_TEMPFAIL)); // cancel while retrying readiness
+  loginAt = 250;
   assert(!replay(5100, 4900, true, EX_TEMPFAIL)); // second press
   assert(gHandoffSeq == 4 && clockMs >= 250);
   // A third press sees loginwindow, while the cancelled switch is still pending.

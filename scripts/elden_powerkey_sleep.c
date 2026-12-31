@@ -61,6 +61,7 @@ extern char **environ;
 
 // Slow login sessions can take >7 s (#110). Older kernels clamp this to 6000.
 // This is a failure bound, not a delay on the normal OFFCONSOLE path.
+#define kHandoffTimeoutMs      4700
 #define kDeferWatchdogMs       10000
 #define kUnlockSockPath        "/var/run/org.elden.unlock.sock"
 #define kLockOnSleepFlagPath   "/Users/Shared/elden-lock-on-sleep"
@@ -403,19 +404,30 @@ static void *power_sleep_worker(void *arg) {
   // WindowServer finishes switching, so neither UID nor elapsed time is an
   // OFFCONSOLE substitute. The kernel owns the sole fail-safe deadline.
   bool owned = !wantLock;  // Never resubmit from loginwindow.
+  bool deferred = false;
   uint64_t nextFallback = 300;
   while (now_ms() - t0 < kDeferWatchdogMs) {
     if (!is_seq_still_pending(svc, mySeq)) {
       notify_cancel_if_latest(mySeq);
       break;
     }
+    // At the normal handoff timeout keep the original kernel defer armed.
+    // Retry verification only, never the switch. Require a stable login
+    // console as well as OFFCONSOLE before releasing a delayed request.
+    if (!deferred && now_ms() - t0 >= kHandoffTimeoutMs) {
+      deferred = true;
+      os_log_info(OS_LOG_DEFAULT, "power-key seq=%llu deferred pending stable handoff", mySeq);
+    }
     bool quick = false;
-    if (ack_matches("OFFCONSOLE", handoff, &quick)) {
+    if (ack_matches("OFFCONSOLE", handoff, &quick) &&
+        (!deferred || is_console_at_loginwindow(NULL))) {
       usleep(20000);  // Let the session transition settle, then recheck cancellation.
       if (!is_seq_still_pending(svc, mySeq)) {
         notify_cancel_if_latest(mySeq);
         break;
       }
+      if (now_ms() - t0 >= kDeferWatchdogMs) break;
+      if (deferred && !is_console_at_loginwindow(NULL)) continue;
       finish_handoff(handoff);
       __atomic_store_n(&gLoginQuick, quick, __ATOMIC_RELEASE);
       if (quick) quick_wake_window(svc, mySeq, t0);
@@ -426,6 +438,10 @@ static void *power_sleep_worker(void *arg) {
         notify_cancel_if_latest(mySeq);
       }
       break;
+    }
+    if (deferred) {
+      usleep(50000);
+      continue;
     }
     if (!owned && ack_matches("PRELOCK", mySeq, NULL)) {
       owned = true;
