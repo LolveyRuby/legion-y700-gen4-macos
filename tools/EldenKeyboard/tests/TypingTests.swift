@@ -181,6 +181,61 @@ struct TypingTests {
         print("PASS focus policy")
     }
 
+    static func checkPlacements() {
+        let suite = "org.elden.placement.tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var prefs = Preferences()
+        var layouts = Set<String>()
+        for input in [Board.full, .touch, .nine] {
+            for split in [false, true] where !split || input != .full {
+                prefs.selectLayout(split ? .split : input, splitInput: input)
+                for page in [input, .digits, .symbols] {
+                    prefs.selectPage(page)
+                    precondition(layouts.insert(prefs.geometryLayout).inserted)
+                }
+            }
+        }
+        layouts.formUnion(["custom.a", "custom.b"])
+        let screens = [CGRect(x: -1400, y: 24, width: 1400, height: 900),
+                       CGRect(x: 0, y: 30, width: 900, height: 1400)]
+        var frames = [String: (CGRect, CGRect)]()
+        defaults.set(PanelSizePreset.wide.rawValue, forKey: "PanelSize")
+        for screen in screens {
+            for layout in layouts {
+                let key = PanelPlacement.key(layout: layout, screen: screen)
+                var value = PanelPlacement.load(key, nine: false, from: defaults)
+                precondition(value.sizing.preset == .wide && value.anchor == nil)
+                let n = CGFloat(frames.count)
+                let rect = CGRect(x: screen.minX + 15 + n, y: screen.minY + 60 + n,
+                                  width: 615 + n, height: 310 + n)
+                value.record(rect, in: screen, resized: false, previewHeight: 0)
+                precondition(!value.sizing.usingCustom && value.sizing.custom == nil)
+                value.record(rect, in: screen, resized: true, previewHeight: 0)
+                value.save(key, to: defaults)
+                frames[key] = (screen, rect)
+            }
+            for right in [false, true] {
+                let a = WingGeometry(screen: screen, right: right, scope: "split.a.")
+                let b = WingGeometry(screen: screen, right: right, scope: "split.b.")
+                let original = b.restored(defaults)
+                let moved = a.moved(original, by: CGPoint(x: 0, y: 72))
+                a.save(moved, to: defaults)
+                precondition(a.restored(defaults) == moved && b.restored(defaults) == original)
+            }
+        }
+        precondition(frames.count == 34)
+        for (key, pair) in frames {
+            let (screen, rect) = pair
+            let value = PanelPlacement.load(key, nine: false, from: UserDefaults(suiteName: suite)!)
+            precondition(value.sizing.usingCustom && value.sizing.custom == rect.size)
+            precondition(value.frame(size: rect.size, in: screen) == rect)
+            let shifted = screen.offsetBy(dx: 120, dy: -40)
+            precondition(value.frame(size: rect.size, in: shifted) == rect.offsetBy(dx: 120, dy: -40))
+        }
+        print("PASS independent layout/orientation placements, move, resize and split isolation")
+    }
+
     static func checkPanelSizes() {
         let desktop = CGSize(width: 1600, height: 900)
         let nine = PanelSizePreset.standard.size(for: desktop, nine: true)
@@ -235,6 +290,7 @@ struct TypingTests {
         try await checkShortcuts()
         checkCandidateInsertion()
         checkPanelSizes()
+        checkPlacements()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()

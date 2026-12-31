@@ -176,7 +176,14 @@ struct Preferences: Codable, Equatable {
     var sounds = kEldenKeyboardDefaults.object(forKey: "KeySounds") as? Bool ?? true
     var haptics = kEldenKeyboardDefaults.object(forKey: "KeyHaptics") as? Bool ?? true
     var auto = kEldenKeyboardDefaults.object(forKey: "AutoShowOnFocus") as? Bool ?? true
-    // Switching temporarily to numbers or symbols should not move the keys.
+    // Keep number/symbol pages distinct for each originating keyboard.
+    var geometryBase: String { (split ? "split." : "single.") + activeLetters.rawValue }
+    var geometryLayout: String {
+        let page = activeBoard == .digits || activeBoard == .symbols ? "." + activeBoard.rawValue : ""
+        return geometryBase + page
+    }
+
+    // New number/symbol pages inherit the sizing constraints of their source.
     var usesNineSize: Bool {
         activeBoard == .nine || ((activeBoard == .digits || activeBoard == .symbols) && activeLetters == .nine)
     }
@@ -215,6 +222,12 @@ struct Preferences: Codable, Equatable {
         }
     }
     var themeChanged: ((LoadedTheme) -> Void)?
+    var geometryChanged: (() -> Void)?
+    var geometryLayout: String {
+        if secure { return prefs.split ? "split.secure" : "single." + Board.full.rawValue }
+        if let id = activeCustomLayoutId, !prefs.split { return "custom." + id }
+        return prefs.geometryLayout
+    }
     var customLayoutChanged: (() -> Void)?
     var contentPacksChanged: ((KeyboardPackSnapshot) -> Void)?
     private var lastAppliedLexiconId: String = KeyboardLexiconPackSpec.defaultId
@@ -839,7 +852,7 @@ struct KeyboardSettings: View {
                         Toggle("按键音", isOn: $model.prefs.sounds)
                         Toggle("触感反馈", isOn: $model.prefs.haptics)
                     }
-                    if model.prefs.split { SplitSettings() }
+                    if model.prefs.split && model.previewText == nil { SplitSettings(model: model) }
                 case 1:
                     Section("手势") {
                         Toggle("滑行输入", isOn: $model.prefs.glide).disabled(!model.canGlide)
@@ -985,7 +998,7 @@ private struct ShortcutEditor: View {
     }
 }
 
-enum PanelSizePreset: Int, CaseIterable {
+enum PanelSizePreset: Int, CaseIterable, Codable {
     case compact = 0
     case standard = 1
     case wide = 2
@@ -1023,7 +1036,7 @@ enum PanelSizePreset: Int, CaseIterable {
     }
 }
 
-struct PanelSizing {
+struct PanelSizing: Codable {
     var preset: PanelSizePreset
     var custom: CGSize?
     var usingCustom: Bool
@@ -1052,6 +1065,40 @@ struct PanelSizing {
         } else {
             preset = PanelSizePreset.allCases[(preset.rawValue + 1) % PanelSizePreset.allCases.count]
         }
+    }
+}
+
+// Store an unclamped bottom center relative to the visible display origin.
+struct PanelPlacement: Codable {
+    var sizing: PanelSizing
+    var anchor: CGPoint?
+
+    static func key(layout: String, screen: CGRect) -> String {
+        "Panel.v1." + (screen.height > screen.width ? "portrait." : "landscape.") + layout
+    }
+
+    static func load(_ key: String, nine: Bool, from defaults: UserDefaults) -> Self {
+        if let data = defaults.data(forKey: key),
+           let value = try? JSONDecoder().decode(Self.self, from: data) { return value }
+        return Self(sizing: PanelSizing(nine: nine, defaults: defaults))
+    }
+
+    func save(_ key: String, to defaults: UserDefaults) {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: key) }
+    }
+
+    mutating func record(_ frame: CGRect, in screen: CGRect, resized: Bool, previewHeight: CGFloat) {
+        anchor = CGPoint(x: frame.midX - screen.minX, y: frame.minY - screen.minY)
+        if resized {
+            sizing.custom = CGSize(width: frame.width, height: frame.height - previewHeight)
+            sizing.usingCustom = true
+        }
+    }
+
+    func frame(size: CGSize, in screen: CGRect) -> CGRect {
+        let offset = anchor ?? CGPoint(x: screen.width / 2, y: 14)
+        let center = CGPoint(x: screen.minX + offset.x, y: screen.minY + offset.y)
+        return KeyboardGeometry.frame(size: size, bottomCenter: center, in: screen.insetBy(dx: 8, dy: 8))
     }
 }
 

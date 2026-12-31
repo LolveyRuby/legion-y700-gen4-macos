@@ -2491,7 +2491,7 @@ private final class KeyboardGrip: NSView {
     var previewHeight: CGFloat = 0
     var rightWing: Bool?
     var onChange: (() -> Void)?
-    var onResize: ((CGSize) -> Void)?
+    var onCommit: ((CGRect, CGRect, Bool, Bool?) -> Void)?
     var onRelease: (() -> Void)?
     var dragging: Bool { drag != nil }
 
@@ -2577,11 +2577,7 @@ private final class KeyboardGrip: NSView {
 
     func end() {
         if let drag, let frame = keyboardWindow?.frame, frame != drag.frame {
-            if let rightWing {
-                WingGeometry(screen: drag.limit, right: rightWing).save(frame)
-            } else if frame.size != drag.frame.size {
-                onResize?(frame.size)
-            }
+            onCommit?(frame, drag.limit, frame.size != drag.frame.size, rightWing)
         }
         touchID = nil
         drag = nil
@@ -2906,22 +2902,55 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         showPanel()
         canvas.performTool("快捷键")
     }
-    private var fullSizing = PanelSizing(nine: false)
-    private var nineSizing = PanelSizing(nine: true)
-    private var sizing: PanelSizing {
-        get { model.usesNineSize ? nineSizing : fullSizing }
-        set {
-            if model.usesNineSize { nineSizing = newValue } else { fullSizing = newValue }
-            if model.previewText == nil { newValue.save(nine: model.usesNineSize) }
-            headerBar?.setSizeTitle(newValue.title)
+    private var placement = PanelPlacement(sizing: PanelSizing(nine: false))
+    private var placementKey = ""
+    private var wingScope = ""
+    private var wingPortrait = false
+    private var previewPlacements = [String: PanelPlacement]()
+    private var sizeTitle: String { placement.sizing.title }
+    private var previewHeight: CGFloat { model.previewText == nil ? 0 : 48 }
+
+    private func loadPlacement(on screen: NSScreen) {
+        wingScope = model.geometryLayout + "."
+        wingPortrait = screen.frame.height > screen.frame.width
+        placementKey = PanelPlacement.key(layout: model.geometryLayout, screen: screen.frame)
+        // Seed a new number/symbol page from its letter keyboard until adjusted.
+        var source = placementKey
+        if model.board == .digits || model.board == .symbols,
+           previewPlacements[source] == nil, kEldenKeyboardDefaults.data(forKey: source) == nil {
+            source = PanelPlacement.key(layout: model.prefs.geometryBase, screen: screen.frame)
+        }
+        placement = previewPlacements[source] ?? PanelPlacement.load(
+            source, nine: model.usesNineSize, from: kEldenKeyboardDefaults)
+    }
+
+    private func savePlacement() {
+        if model.previewText != nil { previewPlacements[placementKey] = placement }
+        else { placement.save(placementKey, to: kEldenKeyboardDefaults) }
+        headerBar?.setSizeTitle(sizeTitle)
+    }
+
+    // Commit only completed user gestures, never AppKit's intermediate rotation frames.
+    private func commitFrame(_ frame: CGRect, limit: CGRect, resized: Bool, right: Bool?) {
+        if let right {
+            guard model.previewText == nil else { return }
+            WingGeometry(screen: limit, right: right, scope: wingScope, portraitOverride: wingPortrait)
+                .save(frame, to: kEldenKeyboardDefaults)
+        } else {
+            placement.record(frame, in: limit.insetBy(dx: -8, dy: -8),
+                             resized: resized, previewHeight: previewHeight)
+            savePlacement()
         }
     }
-    private var sizeTitle: String { sizing.title }
-    private var previewHeight: CGFloat { model.previewText == nil ? 0 : 48 }
-    private var layoutAnchor: CGPoint?
+
+    private func restoredWing(in frame: CGRect, right: Bool) -> CGRect {
+        WingGeometry(screen: frame, right: right, scope: wingScope, portraitOverride: wingPortrait)
+            .restored(kEldenKeyboardDefaults)
+    }
 
     private func preferredSize(for screen: NSScreen) -> NSSize {
         let frame = screen.visibleFrame
+        let sizing = placement.sizing
         var size = sizing.preset.size(for: frame.size, nine: model.usesNineSize)
         if sizing.usingCustom, let custom = sizing.custom { size = custom }
         size.height += previewHeight
@@ -3423,11 +3452,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func setSecure(_ value:Bool) {
         guard model.secure != value else { return }
         shortcutPress.stop()
-        let wasNine = model.usesNineSize
         model.secure = value
         model.panel = ""
         canvas.switchPage()
-        if model.usesNineSize != wasNine { fitPanel(animate: false) }
+        fitPanel(animate: false)
     }
 
     @objc private func onScreenLocked() {
@@ -3490,7 +3518,6 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         handles.removeAll()
         rightPanel = nil
         model.refreshOpacity = nil
-        layoutAnchor = nil
         buildPanel(on: screen)
         if visible { showPanel() }
     }
@@ -3605,12 +3632,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func buildPanel(on display: NSScreen? = nil) {
         let screen = display ?? NSScreen.main ?? NSScreen.screens.first!
         let split = model.prefs.split
-        let sz = split ? WingGeometry(screen: screen.visibleFrame, right: false).restored().size
+        loadPlacement(on: screen)
+        let sz = split ? restoredWing(in: screen.visibleFrame, right: false).size
                        : preferredSize(for: screen)
-        let origin = NSPoint(
-            x: screen.visibleFrame.midX - sz.width / 2,
-            y: screen.visibleFrame.minY + 14
-        )
+        let origin = placement.frame(size: sz, in: screen.visibleFrame).origin
         func makePanel() -> FloatingKeyboardPanel {
             let p = FloatingKeyboardPanel(
                 contentRect: NSRect(origin: origin, size: sz),
@@ -3648,13 +3673,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         hb.autoresizingMask = [.width, .minYMargin]
         model.updatePageSize(for: sz.width)
         hb.setSizeTitle(sizeTitle)
-        let saveSize: (CGSize) -> Void = { [weak self] size in
-            guard let self else { return }
-            self.layoutAnchor = nil
-            var sizing = self.sizing
-            sizing.custom = CGSize(width: size.width, height: size.height - resultH)
-            sizing.usingCustom = true
-            self.sizing = sizing
+        let commit: (CGRect, CGRect, Bool, Bool?) -> Void = { [weak self] frame, limit, resized, right in
+            self?.commitFrame(frame, limit: limit, resized: resized, right: right)
         }
         let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: keyHeight), preview: preview)
         cv.autoresizingMask = [.width, .height]
@@ -3688,8 +3708,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         model.themeChanged = { [weak self] loaded in
             self?.applyTheme(loaded)
         }
+        model.geometryChanged = { [weak self] in self?.refit() }
         model.customLayoutChanged = { [weak self] in
             self?.canvas?.switchPage()
+            self?.refit()
         }
         model.contentPacksChanged = { [weak self] _ in
             guard let self, let cv = self.canvas else { return }
@@ -3757,7 +3779,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             {
                 cv.switchPage()
             }
-            if !self.model.secure && prefs.usesNineSize != previous.usesNineSize {
+            if !self.model.secure && prefs.geometryLayout != previous.geometryLayout {
                 self.fitPanel(animate: true)
             }
         }
@@ -3815,6 +3837,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 let bar = makePanel()
                 bar.setFrame(WingGeometry.handleFrame(wing.frame), display: false)
                 let handle = KeyboardGrip(frame: CGRect(origin: .zero, size: KeyboardGeometry.gripSize))
+                handle.onCommit = commit
                 handle.rightWing = right
                 handle.onChange = { [weak self] in self?.updateGeometry() }
                 bar.contentView = handle
@@ -3834,7 +3857,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             view.toolTip = "拖动调整键盘大小"
             view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
                                      corner.top ? .minYMargin : .maxYMargin]
-            view.onResize = saveSize
+            view.onCommit = commit
             corners.append(view)
             content.addSubview(view)
         }
@@ -3861,8 +3884,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         handle.collectionBehavior = p.collectionBehavior
         handle.contentView = grip
         gripPanel = handle
+        grip.onCommit = commit
         grip.onRelease = { [weak self] in
-            self?.layoutAnchor = nil
             self?.positionGrip()
         }
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
@@ -3875,6 +3898,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             let grip = KeyboardGrip(frame: CGRect(x:corner.left ? 0 : content.bounds.width-26,
                 y:corner.top ? content.bounds.height-26 : 0,width:26,height:26))
             grip.corner = corner
+            grip.onCommit = { [weak self] frame, limit, resized, side in
+                self?.commitFrame(frame, limit: limit, resized: resized, right: side)
+            }
             grip.rightWing = right
             grip.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
                                      corner.top ? .minYMargin : .maxYMargin]
@@ -3949,31 +3975,27 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func refit() {
-        layoutAnchor = nil
         fitPanel(animate: false)
     }
 
     private func fitPanel(animate: Bool) {
         guard let panel, let screen = panel.screen ?? NSScreen.main else { return }
+        if grip.dragging { grip.end() }
+        for view in corners where view.dragging { view.end() }
+        loadPlacement(on: screen)
         (canvas.superview as? KeyboardContentView)?.nine = model.usesNineSize
         if let rightPanel {
-            for view in corners where view.dragging { view.end() }
             let f = screen.visibleFrame
             (rightPanel.contentView as? KeyboardContentView)?.nine = model.usesNineSize
-            panel.setFrame(WingGeometry(screen: f, right: false).restored(), display: false)
-            rightPanel.setFrame(WingGeometry(screen: f, right: true).restored(), display: false)
+            panel.setFrame(restoredWing(in: f, right: false), display: false)
+            rightPanel.setFrame(restoredWing(in: f, right: true), display: false)
             updateGeometry()
             if screenLocked { showLockPill() }
             return
         }
         for corner in corners { corner.nine = model.usesNineSize }
         headerBar.setSizeTitle(sizeTitle)
-        // Keep the unclamped anchor until the user moves or resizes the panel.
-        // A wider layout touching the display edge must not shift the next narrow one.
-        let anchor = layoutAnchor ?? CGPoint(x: panel.frame.midX, y: panel.frame.minY)
-        layoutAnchor = anchor
-        let frame = KeyboardGeometry.frame(size: preferredSize(for: screen), bottomCenter: anchor,
-                                           in: screen.visibleFrame.insetBy(dx: 8, dy: 8))
+        let frame = placement.frame(size: preferredSize(for: screen), in: screen.visibleFrame)
         if panel.frame != frame {
             let motion = animate && panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             panel.setFrame(frame, display: true, animate: motion)
@@ -4044,7 +4066,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     private func cycleSize() {
         if model.prefs.split { openSettings(); return }
-        sizing.cycle()
+        placement.sizing.cycle()
+        savePlacement()
         fitPanel(animate: true)
     }
 

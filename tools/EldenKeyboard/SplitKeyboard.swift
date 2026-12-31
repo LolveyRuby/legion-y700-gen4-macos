@@ -2,16 +2,19 @@
 import SwiftUI
 
 struct SplitSettings: View {
+    @ObservedObject var model: KeyboardState
+    private var scope: String { model.geometryLayout + "." }
     @State private var right = false
     @State private var revision = 0
     private func dimension(_ key: String, _ fallback: Double) -> Binding<Double> {
-        let prefs = UserDefaults.standard
+        let prefs = kEldenKeyboardDefaults
         let side = right ? "Right" : "Left"
         let name = key.replacingOccurrences(of:"Width",with:side+"Width").replacingOccurrences(of:"Height",with:side+"Height")
         return Binding(get:{
-            (prefs.object(forKey:name) as? Double) ?? (prefs.object(forKey:key) as? Double) ?? fallback
+            (prefs.object(forKey:scope+name) as? Double) ?? (prefs.object(forKey:name) as? Double) ?? (prefs.object(forKey:key) as? Double) ?? fallback
         },set:{ value in
-            prefs.set(value,forKey:name)
+            prefs.set(value,forKey:scope+name)
+            model.geometryChanged?()
             revision += 1
         })
     }
@@ -37,12 +40,17 @@ struct SplitSettings: View {
             }
             Button("恢复两侧默认大小和位置") {
                 for orientation in ["Landscape","Portrait"] {
-                    for side in ["","Left","Right"] {
-                        for name in ["Width","Height","Inset","Bottom"] {
-                            UserDefaults.standard.removeObject(forKey:orientation+side+name)
-                        }
+                    for side in ["Left","Right"] {
+                        let prefix = scope + orientation + side
+                        let portrait = orientation == "Portrait"
+                        let prefs = kEldenKeyboardDefaults
+                        prefs.set(portrait ? 46 : 36, forKey: prefix+"Width")
+                        prefs.set(portrait ? 31 : 43, forKey: prefix+"Height")
+                        prefs.set(0, forKey: prefix+"Inset")
+                        prefs.set(0, forKey: prefix+"Bottom")
                     }
                 }
+                model.geometryChanged?()
                 revision += 1
             }
         }

@@ -81,7 +81,25 @@ private extension EldenKeyboardAppDelegate {
         precondition(panel.screen == display)
         precondition(rightPanel == nil && panel.isVisible && gripPanel.isVisible)
         let initialSize = panel.frame.size
+        let limit = display.visibleFrame.insetBy(dx: 8, dy: 8)
+        let savedFrame = panel.frame
+        let shifted = savedFrame.offsetBy(dx: 0, dy: 18)
+        grip.onCommit?(shifted, limit, false, nil)
+        model.prefs.board = .touch
+        let touchFrame = panel.frame
+        model.prefs.board = .full
+        precondition(panel.frame == shifted)
+        hidePanel()
+        showPanel()
+        precondition(panel.frame == shifted)
+        grip.onCommit?(savedFrame, limit, false, nil)
+        model.prefs.board = .touch
+        precondition(panel.frame == touchFrame)
+        model.prefs.board = .full
+        precondition(panel.frame == savedFrame)
+        print("PASS move-only placement across same-size layout changes and hide/show")
         let saved = UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double
+        // The default glass theme clamps panel opacity at 18% even at 85% transparency.
         func checkAlpha(_ expected: CGFloat) {
             precondition(abs(panel.alphaValue - expected) < 0.001)
             if let rightPanel {
@@ -96,10 +114,10 @@ private extension EldenKeyboardAppDelegate {
             model.prefs.board = layout
             checkAlpha(0.35)
             model.transparency = 85
-            checkAlpha(0.15)
+            checkAlpha(0.18)
             hidePanel()
             showPanel()
-            checkAlpha(0.15)
+            checkAlpha(0.18)
             model.transparency = 5
             checkAlpha(0.95)
             model.transparency = 65
@@ -119,7 +137,7 @@ private extension EldenKeyboardAppDelegate {
             let gap = CGPoint(x: (panel.frame.maxX + rightPanel!.frame.minX)/2, y: panel.frame.midY)
             precondition(!isPointInsideOwnPanels(gap))
             model.transparency = 85
-            precondition(abs(panel.alphaValue - 0.15) < 0.001 && abs(rightPanel!.alphaValue - 0.15) < 0.001)
+            precondition(abs(panel.alphaValue - 0.18) < 0.001 && abs(rightPanel!.alphaValue - 0.18) < 0.001)
             precondition(handles.allSatisfy { $0.bar.alphaValue == 1 })
             hidePanel()
             precondition(!panel.isVisible && !rightPanel!.isVisible && handles.allSatisfy { !$0.bar.isVisible })
@@ -128,7 +146,7 @@ private extension EldenKeyboardAppDelegate {
             showPanel()
             precondition(panel.screen == display)
             precondition(panel.frame.size == initialSize && gripPanel.isVisible)
-            checkAlpha(0.15)
+            checkAlpha(0.18)
             model.transparency = 65
         }
         hidePanel()
