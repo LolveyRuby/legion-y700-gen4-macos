@@ -350,7 +350,12 @@ private extension FullKeyboardCanvasView {
             func checkDelete() {
                 let d=keyRects.first{$0.0.id=="bs"}!.1
                 let ret=keyRects.first{$0.0.id=="ret"}!.1
-                precondition(abs(d.maxX-ret.maxX)<2 && d.maxY<ret.minY && ret.minY-d.maxY<10)
+                if model.board == .symbols {
+                    // The symbol footer places delete immediately left of return.
+                    precondition(d.midY == ret.midY && d.maxX < ret.minX && ret.minX - d.maxX < 10)
+                } else {
+                    precondition(abs(d.maxX-ret.maxX)<2 && d.maxY<ret.minY && ret.minY-d.maxY<10)
+                }
             }
             checkDelete()
             tap("bs")
