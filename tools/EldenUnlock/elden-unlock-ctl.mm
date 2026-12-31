@@ -42,6 +42,7 @@ void usage() {
         "  elden-unlock-ctl disable-authdb [--enable-autologin [user]]\n"
         "  elden-unlock-ctl autologin <on|off> [user]\n"
         "  elden-unlock-ctl lock | switch\n"
+        "  elden-unlock-ctl verify-offconsole\n"
         "  elden-unlock-ctl rescue-native-lock\n");
 }
 
@@ -102,7 +103,8 @@ int main(int argc, char **argv) {
     if (argc < 2) { usage(); return 2; }
     std::string cmd = argv[1];
 
-    if (cmd == "lock" || cmd == "switch" || cmd == "rescue-native-lock") {
+    const bool verifyOnly = cmd == "verify-offconsole";
+    if (verifyOnly || cmd == "lock" || cmd == "switch" || cmd == "rescue-native-lock") {
         const bool rescueOnly = (cmd == "rescue-native-lock");
         // The bridge invokes this as the desktop user. Recheck console ownership
         // under the same lock used by EldenStatus, including the prelock fallback.
@@ -117,6 +119,17 @@ int main(int argc, char **argv) {
             }
             perror("FAIL: login switch lock");
             return 1;
+        }
+        // Follow up a slow submission under the original user's gate.
+        // Never submit a second switch or treat display sleep as completion.
+        if (verifyOnly) {
+            @autoreleasepool {
+                NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+                NSNumber *active = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+                if (!active || active.boolValue) return EX_TEMPFAIL;
+                eldenFinishSwitch(gate.fd);
+                return EXIT_SUCCESS;
+            }
         }
         void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY);
         typedef void (*VoidFn)(void);

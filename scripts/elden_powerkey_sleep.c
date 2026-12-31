@@ -348,6 +348,33 @@ static void notify_cancel_if_latest(uint64_t seq) {
 // Only the matching completion may retire a submission across worker generations.
 static uint64_t gHandoffSeq = 0;
 
+// Only ctl-owned attempts may use a later session probe. Keep the original
+// Aqua uid paired with its sequence even when a press cancels the sleep.
+static pthread_mutex_t gFallbackLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t gFallbackSeq;
+static uid_t gFallbackUid;
+
+static void remember_fallback(uint64_t seq, uid_t uid) {
+  pthread_mutex_lock(&gFallbackLock);
+  if (__atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE) == seq) {
+    gFallbackSeq = seq;
+    gFallbackUid = uid;
+  }
+  pthread_mutex_unlock(&gFallbackLock);
+}
+
+static bool verified_fallback(uint64_t seq, uint64_t *nextProbe) {
+  if (now_ms() < *nextProbe) return false;
+  pthread_mutex_lock(&gFallbackLock);
+  const uid_t uid = gFallbackSeq == seq ? gFallbackUid : 0;
+  pthread_mutex_unlock(&gFallbackLock);
+  if (uid < 500 || !is_console_at_loginwindow(NULL) || ack_matches("PRELOCK", seq, NULL)) return false;
+  const int result = spawn_unlock_ctl_in_session(uid, "verify-offconsole");
+  *nextProbe = now_ms() + 500;
+  return result == EXIT_SUCCESS && __atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE) == seq &&
+         !ack_matches("PRELOCK", seq, NULL) && is_console_at_loginwindow(NULL);
+}
+
 static void finish_handoff(uint64_t seq) {
   (void)__atomic_compare_exchange_n(&gHandoffSeq, &seq, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
@@ -405,7 +432,7 @@ static void *power_sleep_worker(void *arg) {
   // OFFCONSOLE substitute. The kernel owns the sole fail-safe deadline.
   bool owned = !wantLock;  // Never resubmit from loginwindow.
   bool deferred = false;
-  uint64_t nextFallback = 300;
+  uint64_t nextFallback = 300, nextProbe = 0;
   while (now_ms() - t0 < kDeferWatchdogMs) {
     if (!is_seq_still_pending(svc, mySeq)) {
       notify_cancel_if_latest(mySeq);
@@ -439,6 +466,12 @@ static void *power_sleep_worker(void *arg) {
       }
       break;
     }
+    if ((!wantLock || (!owned && now_ms() - t0 >= 1500)) && verified_fallback(handoff, &nextProbe)) {
+      finish_handoff(handoff);
+      if (now_ms() - t0 < kDeferWatchdogMs && is_seq_still_pending(svc, mySeq) &&
+          is_console_at_loginwindow(NULL)) ack_kernel_sleep(mySeq);
+      break;
+    }
     if (deferred) {
       usleep(50000);
       continue;
@@ -451,6 +484,7 @@ static void *power_sleep_worker(void *arg) {
     // EX_TEMPFAIL can mean an unresolved submission, not just gate contention.
     const uint64_t elapsed = now_ms() - t0;
     if (!owned && elapsed >= nextFallback && elapsed < 1500 && is_seq_still_pending(svc, mySeq)) {
+      remember_fallback(mySeq, desktopUid);
       const int result = spawn_unlock_ctl_in_session(desktopUid, "lock");
       if (result == EXIT_SUCCESS && is_console_at_loginwindow(NULL) &&
           !ack_matches("PRELOCK", mySeq, NULL)) {
@@ -475,9 +509,11 @@ static void *sleep_display_now_legacy(void *arg) {
     // Give a late completion one ctl verification window. A new press or
     // wake invalidates this generation. Never synthesize an ACK on timeout.
     const uint64_t start = now_ms();
+    uint64_t nextProbe = 0;
     while (!ack_matches("OFFCONSOLE", pending, NULL)) {
       if (!current_display_request(gen) || now_ms() - start >= 4000ULL ||
           __atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE) != pending) return NULL;
+      if (verified_fallback(pending, &nextProbe)) break;
       usleep(50000);
     }
     usleep(20000);

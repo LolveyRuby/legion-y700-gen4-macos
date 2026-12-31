@@ -9,6 +9,7 @@ src=../../scripts/elden_powerkey_sleep.c
 {
 cat <<'C'
 #include <assert.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,7 +30,9 @@ static bool request_display_lock(uint64_t gen, const char *cmd) {
   return false;
 }
 static bool display_sleep_now(void) { ++blanks; return true; }
-static int ctlCalls, ctlResult;
+static int ctlCalls, ctlResult, probes;
+static uint64_t offConsoleAt = UINT64_MAX;
+static bool slowCtl;
 static uint64_t now_ms(void) { return clockMs; }
 static void usleep(unsigned us) { clockMs += us / 1000; }
 static bool is_seq_still_pending(int svc, uint64_t seq) {
@@ -52,7 +55,13 @@ static void ack_kernel_sleep(uint64_t seq) {
   ackAt = clockMs;
 }
 static int spawn_unlock_ctl_in_session(uid_t uid, const char *cmd) {
-  assert(uid == 501 && !strcmp(cmd, "lock"));
+  assert(uid == 501);
+  if (!strcmp(cmd, "verify-offconsole")) {
+    ++probes;
+    return clockMs >= offConsoleAt ? EXIT_SUCCESS : EX_TEMPFAIL;
+  }
+  assert(!strcmp(cmd, "lock"));
+  if (slowCtl) clockMs += 3000;
   ++ctlCalls;
   return ctlResult;
 }
@@ -67,10 +76,16 @@ static int spawn_unlock_ctl_in_session(uid_t uid, const char *cmd) {
 #define os_log_info(...) ((void)0)
 #define quick_wake_window(...) ((void)0)
 C
-sed -n '/^#define kHandoffTimeoutMs/p; /^#define kDeferWatchdogMs/p; /^static bool ack_matches(/,/^}/p; /^static uint64_t gHandoffSeq/,/^}/p; /^static void \*power_sleep_worker(/,/^}/p; /^static void \*sleep_display_now_legacy(/,/^}/p' "$src"
+sed -n '
+  /^#define kHandoffTimeoutMs/p
+  /^#define kDeferWatchdogMs/p
+  /^static bool ack_matches(/,/^}/p
+  /^static uint64_t gHandoffSeq/,/^static void \*sleep_display_now_legacy(/p
+  /^static void \*sleep_display_now_legacy(/,/^}/ { /^static void \*sleep_display_now_legacy(/!p; }
+' "$src"
 cat <<'C'
 static uint64_t replay(uint64_t ready, uint64_t cancel, bool owner, int result) {
-  gHandoffSeq = 0;
+  gHandoffSeq = gFallbackSeq = probes = 0;
   readyAt = ready;
   cancelAt = cancel;
   clockMs = ackAt = ctlCalls = 0;
@@ -120,7 +135,24 @@ int main(void) {
   assert(!replay(UINT64_MAX, UINT64_MAX, false, EXIT_SUCCESS) && ctlCalls == 1);
   loginAt = 250;
   assert(replay(UINT64_MAX, UINT64_MAX, false, EXIT_SUCCESS) && ctlCalls == 1);
-  puts("PASS: slow OFFCONSOLE, cancellation, missing ACK and ctl fallback");
+  // No EldenStatus. ctl times out at 3 s, then the Aqua session resigns.
+  slowCtl = true;
+  offConsoleAt = 5600;
+  assert(replay(UINT64_MAX, UINT64_MAX, false, EX_TEMPFAIL) >= offConsoleAt);
+  assert(ctlCalls == 1 && probes > 0 && !gHandoffSeq);
+  offConsoleAt = 11500;
+  assert(!replay(UINT64_MAX, UINT64_MAX, false, EX_TEMPFAIL));
+  sleep_display_now_legacy((void *)1);
+  assert(clockMs >= offConsoleAt && blanks == 3 && !gHandoffSeq && ctlCalls == 1);
+  offConsoleAt = 16000;
+  assert(!replay(UINT64_MAX, UINT64_MAX, false, EX_TEMPFAIL));
+  assert(gHandoffSeq == 4 && ctlCalls == 1);
+  currentSeq = 5;
+  next = malloc(sizeof(*next));
+  *next = (PowerSleepTask){1, currentSeq};
+  power_sleep_worker(next);
+  assert(ackAt >= offConsoleAt && !gHandoffSeq && ctlCalls == 1);
+  puts("PASS: slow OFFCONSOLE, cancellation, missing ACK and late ctl verification");
 }
 C
 } > "$tmp/worker.c"
