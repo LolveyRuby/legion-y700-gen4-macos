@@ -118,7 +118,7 @@ static int key_mode(void) {
 
 static void ack_kernel_sleep(uint64_t seq) {
   if (seq == 0) return;
-  // With lock-only selected, the watchdog blanks the display if the handoff failed.
+  // Lock-only still requires a login window after the verified handoff.
   if (key_mode() == 2 && !is_console_at_loginwindow(NULL)) return;
   int v = (int)(seq & 0x7fffffffULL);
   __atomic_store_n(&gLastPowerAckAtMs, now_ms(), __ATOMIC_RELEASE);
@@ -343,6 +343,14 @@ static void notify_cancel_if_latest(uint64_t seq) {
   if (__atomic_load_n(&gLatestPowerSeq, __ATOMIC_ACQUIRE) == seq) (void)notify_post(kNotifyCancel);
 }
 
+// Cancellation retires the sleep request, but cannot retract an Aqua switch.
+// Only the matching completion may retire a submission across worker generations.
+static uint64_t gHandoffSeq = 0;
+
+static void finish_handoff(uint64_t seq) {
+  (void)__atomic_compare_exchange_n(&gHandoffSeq, &seq, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 static void *power_sleep_worker(void *arg) {
   PowerSleepTask *task = (PowerSleepTask *)arg;
   const uint64_t mySeq = task->seq;
@@ -360,7 +368,8 @@ static void *power_sleep_worker(void *arg) {
   const bool wantLock = !alreadyLocked && (key_mode() != 0 ||
                         (lock_on_sleep_enabled() && is_elden_unlock_authdb_enabled()));
 
-  if (!wantLock) {
+  const uint64_t prior = __atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE);
+  if (!wantLock && !prior) {
     if (alreadyLocked && __atomic_load_n(&gLoginQuick, __ATOMIC_ACQUIRE)) {
       quick_wake_window(svc, mySeq, t0);
     }
@@ -375,17 +384,25 @@ static void *power_sleep_worker(void *arg) {
     IOObjectRelease(svc);
     return NULL;
   }
-  // Write seq & clear ack, then post Darwin notification to EldenStatus (<20 ms instant black curtain).
-  char reqBuf[32];
-  snprintf(reqBuf, sizeof(reqBuf), "%llu\n", (unsigned long long)mySeq);
-  write_shared_file(kPowerKeyReqPath, reqBuf);
-  write_shared_file(kPowerKeyAckPath, "");
-  (void)notify_post(kNotifyPrelock);
+  const uint64_t handoff = wantLock ? mySeq : prior;
+  if (wantLock) {
+    uint64_t expected = prior;
+    if (!__atomic_compare_exchange_n(&gHandoffSeq, &expected, mySeq, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      IOObjectRelease(svc);
+      return NULL;
+    }
+    char reqBuf[32];
+    snprintf(reqBuf, sizeof(reqBuf), "%llu\n", (unsigned long long)mySeq);
+    write_shared_file(kPowerKeyReqPath, reqBuf);
+    write_shared_file(kPowerKeyAckPath, "");
+    (void)notify_post(kNotifyPrelock);
+  }
 
   // PRELOCK only transfers ownership. The console UID can flip before
   // WindowServer finishes switching, so neither UID nor elapsed time is an
   // OFFCONSOLE substitute. The kernel owns the sole fail-safe deadline.
-  bool owned = false;
+  bool owned = !wantLock;  // Never resubmit from loginwindow.
   uint64_t nextFallback = 300;
   while (now_ms() - t0 < kDeferWatchdogMs) {
     if (!is_seq_still_pending(svc, mySeq)) {
@@ -393,12 +410,13 @@ static void *power_sleep_worker(void *arg) {
       break;
     }
     bool quick = false;
-    if (ack_matches("OFFCONSOLE", mySeq, &quick)) {
+    if (ack_matches("OFFCONSOLE", handoff, &quick)) {
       usleep(20000);  // Let the session transition settle, then recheck cancellation.
       if (!is_seq_still_pending(svc, mySeq)) {
         notify_cancel_if_latest(mySeq);
         break;
       }
+      finish_handoff(handoff);
       __atomic_store_n(&gLoginQuick, quick, __ATOMIC_RELEASE);
       if (quick) quick_wake_window(svc, mySeq, t0);
       if (is_seq_still_pending(svc, mySeq)) {
@@ -419,8 +437,9 @@ static void *power_sleep_worker(void *arg) {
     if (!owned && elapsed >= nextFallback && elapsed < 1500 && is_seq_still_pending(svc, mySeq)) {
       const int result = spawn_unlock_ctl_in_session(desktopUid, "lock");
       if (result == EXIT_SUCCESS && is_console_at_loginwindow(NULL) &&
-          !ack_matches("PRELOCK", mySeq, NULL) && is_seq_still_pending(svc, mySeq)) {
-        ack_kernel_sleep(mySeq);
+          !ack_matches("PRELOCK", mySeq, NULL)) {
+        finish_handoff(mySeq);
+        if (is_seq_still_pending(svc, mySeq)) ack_kernel_sleep(mySeq);
         break;
       }
       nextFallback = result == EX_TEMPFAIL ? now_ms() - t0 + 200 : UINT64_MAX;
@@ -433,12 +452,22 @@ static void *power_sleep_worker(void *arg) {
 
 static void *sleep_display_now_legacy(void *arg) {
   const uint64_t gen = (uint64_t)(uintptr_t)arg;
+  // The watchdog can emit a display request without a kernel ACK. A busy
+  // ctl or an early UID change must never turn that into an unconditional blank.
+  const uint64_t pending = __atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE);
+  if (pending) {
+    if (!ack_matches("OFFCONSOLE", pending, NULL)) return NULL;
+    usleep(20000);
+    if (!current_display_request(gen) || !is_console_at_loginwindow(NULL)) return NULL;
+    finish_handoff(pending);
+  }
   const uint64_t lastAck = __atomic_load_n(&gLastPowerAckAtMs, __ATOMIC_ACQUIRE);
   const bool fromPowerAck = (lastAck != 0) && (now_ms() - lastAck < 2500ULL);
   // A completed power-key handoff (including a USB/DP downgrade) already
   // coordinated the lock. Only independent legacy requests need to start one.
-  if (!fromPowerAck && request_display_lock(gen, "lock")) usleep(120000);
-  if (current_display_request(gen)) (void)display_sleep_now();
+  if (!pending && !fromPowerAck && request_display_lock(gen, "lock")) usleep(120000);
+  if (current_display_request(gen) && !__atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE))
+    (void)display_sleep_now();
   return NULL;
 }
 

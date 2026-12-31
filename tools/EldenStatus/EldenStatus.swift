@@ -4678,7 +4678,7 @@ final class EldenLockManager: NSObject {
                 guard let self else { return }
                 self.dismissLockingHud(animated: true)
                 self.state.onPowerKeyCancelOrTimeout()
-                self.activePrelockSeq = 0
+                // A HUD timeout cannot cancel the submitted session switch.
                 self.resumeDeferredSwitchVerifyIfNeeded()
                 self.resumeDesktopIfUnlocked()
             }
@@ -4748,7 +4748,7 @@ final class EldenLockManager: NSObject {
         dismissLockingHud(animated: true)
         cancelWakeChecks()
         state.onPowerKeyCancelOrTimeout()
-        activePrelockSeq = 0
+        // Keep the sequence for sessionDidResignActive even after sleep cancellation.
         resumeDeferredSwitchVerifyIfNeeded()
         resumeDesktopIfUnlocked()
     }

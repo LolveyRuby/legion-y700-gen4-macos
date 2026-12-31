@@ -20,11 +20,20 @@ typedef int io_service_t;
 typedef struct { io_service_t svc; uint64_t seq; } PowerSleepTask;
 static uint64_t clockMs, readyAt, cancelAt, ackAt;
 static bool gLoginQuick, owned;
+static uint64_t currentSeq = 4, gLastPowerAckAtMs;
+static int blanks, lockCalls;
+static bool current_display_request(uint64_t gen) { return gen == 1; }
+static bool request_display_lock(uint64_t gen, const char *cmd) {
+  assert(gen == 1 && !strcmp(cmd, "lock"));
+  ++lockCalls;
+  return false;
+}
+static bool display_sleep_now(void) { ++blanks; return true; }
 static int ctlCalls, ctlResult;
 static uint64_t now_ms(void) { return clockMs; }
 static void usleep(unsigned us) { clockMs += us / 1000; }
 static bool is_seq_still_pending(int svc, uint64_t seq) {
-  return svc == 1 && seq == 4 && clockMs < cancelAt;
+  return svc == 1 && seq == currentSeq && clockMs < cancelAt;
 }
 static bool is_console_at_loginwindow(uid_t *uid) {
   if (uid) *uid = 501;
@@ -39,7 +48,7 @@ static bool read_shared_file(const char *path, char *buf, size_t size) {
   return true;
 }
 static void ack_kernel_sleep(uint64_t seq) {
-  assert(seq == 4 && !ackAt && clockMs < cancelAt);
+  assert(seq == currentSeq && !ackAt && clockMs < cancelAt);
   ackAt = clockMs;
 }
 static int spawn_unlock_ctl_in_session(uid_t uid, const char *cmd) {
@@ -58,9 +67,10 @@ static int spawn_unlock_ctl_in_session(uid_t uid, const char *cmd) {
 #define os_log_info(...) ((void)0)
 #define quick_wake_window(...) ((void)0)
 C
-sed -n '/^#define kDeferWatchdogMs/p; /^static bool ack_matches(/,/^}/p; /^static void \*power_sleep_worker(/,/^}/p' "$src"
+sed -n '/^#define kDeferWatchdogMs/p; /^static bool ack_matches(/,/^}/p; /^static uint64_t gHandoffSeq/,/^}/p; /^static void \*power_sleep_worker(/,/^}/p; /^static void \*sleep_display_now_legacy(/,/^}/p' "$src"
 cat <<'C'
 static uint64_t replay(uint64_t ready, uint64_t cancel, bool owner, int result) {
+  gHandoffSeq = 0;
   readyAt = ready;
   cancelAt = cancel;
   clockMs = ackAt = ctlCalls = 0;
@@ -80,10 +90,27 @@ int main(void) {
     assert(ack >= t + 20 && ack < t + 35);
   }
   assert(!replay(5100, 4900, true, EX_TEMPFAIL)); // second press
+  assert(gHandoffSeq == 4 && clockMs >= 250);
+  // A third press sees loginwindow, while the cancelled switch is still pending.
+  currentSeq = 5;
+  cancelAt = UINT64_MAX;
+  PowerSleepTask *next = malloc(sizeof(*next));
+  *next = (PowerSleepTask){1, currentSeq};
+  power_sleep_worker(next);
+  assert(ackAt >= 5120 && !gHandoffSeq && !ctlCalls);
+  currentSeq = 4;
   assert(!replay(5100, 5110, true, EX_TEMPFAIL)); // during settle
   assert(!replay(UINT64_MAX, UINT64_MAX, true, EX_TEMPFAIL));
   assert(clockMs >= kDeferWatchdogMs); // no synthetic ACK on timeout
   assert(!replay(UINT64_MAX, UINT64_MAX, false, EX_TEMPFAIL));
+  sleep_display_now_legacy((void *)1);
+  assert(!blanks && !lockCalls); // no watchdog blank after unresolved ctl
+  owned = true;
+  readyAt = clockMs;
+  sleep_display_now_legacy((void *)1);
+  assert(blanks == 1 && !lockCalls && !gHandoffSeq);
+  sleep_display_now_legacy((void *)1);
+  assert(blanks == 2 && lockCalls == 1); // independent legacy request
   assert(replay(UINT64_MAX, UINT64_MAX, false, EXIT_SUCCESS) && ctlCalls == 1);
   puts("PASS: slow OFFCONSOLE, cancellation, missing ACK and ctl fallback");
 }
