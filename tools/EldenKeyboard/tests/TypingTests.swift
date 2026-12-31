@@ -218,12 +218,27 @@ struct TypingTests {
             for right in [false, true] {
                 let a = WingGeometry(screen: screen, right: right, scope: "split.a.")
                 let b = WingGeometry(screen: screen, right: right, scope: "split.b.")
-                let original = b.restored(defaults)
+                let original = b.restored(defaults, legacyPrefs: defaults)
                 let moved = a.moved(original, by: CGPoint(x: 0, y: 72))
                 a.save(moved, to: defaults)
-                precondition(a.restored(defaults) == moved && b.restored(defaults) == original)
+                precondition(a.restored(defaults) == moved && b.restored(defaults, legacyPrefs: defaults) == original)
+                for suffix in [Board.digits.rawValue + ".", Board.symbols.rawValue + "."] {
+                    var page = a
+                    page.scope += suffix
+                    precondition(page.restored(defaults) == moved)
+                    page.save(original, to: defaults)
+                    precondition(page.restored(defaults) == original && a.restored(defaults) == moved)
+                }
             }
         }
+        let legacy = UserDefaults(suiteName: suite + ".legacy")!
+        defer { legacy.removePersistentDomain(forName: suite + ".legacy") }
+        let wing = WingGeometry(screen: CGRect(x: 0, y: 0, width: 900, height: 840),
+                                right: false, scope: "split.touch.", portraitOverride: true)
+        legacy.set(40, forKey: "PortraitLeftWidth")
+        let restored = wing.restored(defaults, legacyPrefs: legacy)
+        precondition(restored.width == (wing.span * 0.4).rounded())
+        precondition(wing.drag(restored, .topRight, by: CGPoint(x: -100, y: 0)).width == wing.minWidth)
         precondition(frames.count == 34)
         for (key, pair) in frames {
             let (screen, rect) = pair

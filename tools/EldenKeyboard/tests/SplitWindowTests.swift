@@ -83,7 +83,10 @@ private extension EldenKeyboardAppDelegate {
         let initialSize = panel.frame.size
         let limit = display.visibleFrame.insetBy(dx: 8, dy: 8)
         let savedFrame = panel.frame
-        let shifted = savedFrame.offsetBy(dx: 0, dy: 18)
+        let up = limit.maxY - savedFrame.maxY
+        let down = savedFrame.minY - limit.minY
+        let shifted = savedFrame.offsetBy(dx: 0, dy: up >= down ? min(18, up) : -min(18, down))
+        precondition(shifted != savedFrame && limit.contains(shifted))
         grip.onCommit?(shifted, limit, false, nil)
         model.prefs.board = .touch
         let touchFrame = panel.frame

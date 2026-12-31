@@ -11,7 +11,7 @@ struct SplitSettings: View {
         let side = right ? "Right" : "Left"
         let name = key.replacingOccurrences(of:"Width",with:side+"Width").replacingOccurrences(of:"Height",with:side+"Height")
         return Binding(get:{
-            (prefs.object(forKey:scope+name) as? Double) ?? (prefs.object(forKey:name) as? Double) ?? (prefs.object(forKey:key) as? Double) ?? fallback
+            WingGeometry.value(in: prefs, scope: scope, sideKey: name, commonKey: key) ?? fallback
         },set:{ value in
             prefs.set(value,forKey:scope+name)
             model.geometryChanged?()

@@ -2483,7 +2483,7 @@ private final class HeaderBarView: NSView {
 // The center grip moves the parent panel. Corner grips resize their own panel.
 @MainActor
 private final class KeyboardGrip: NSView {
-    private var drag: (point: CGPoint, frame: CGRect, limit: CGRect)?
+    private var drag: (point: CGPoint, frame: CGRect, limit: CGRect, portrait: Bool)?
     private var touchID: NSObjectProtocol?
     private var lastTouch: CFTimeInterval = 0
     var corner: KeyboardGeometry.Corner?
@@ -2543,7 +2543,8 @@ private final class KeyboardGrip: NSView {
     private func begin(_ location: CGPoint) {
         guard let window, let keyboard = keyboardWindow, let screen = keyboard.screen else { return }
         drag = (window.convertPoint(toScreen: convert(location, to: nil)), keyboard.frame,
-                rightWing == nil ? screen.visibleFrame.insetBy(dx: 8, dy: 8) : screen.visibleFrame)
+                rightWing == nil ? screen.visibleFrame.insetBy(dx: 8, dy: 8) : screen.visibleFrame,
+                screen.frame.height > screen.frame.width)
         needsDisplay = true
     }
 
@@ -2552,7 +2553,7 @@ private final class KeyboardGrip: NSView {
         let point = window.convertPoint(toScreen: convert(location, to: nil))
         if let rightWing {
             let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
-            let geometry = WingGeometry(screen: drag.limit, right: rightWing)
+            let geometry = WingGeometry(screen: drag.limit, right: rightWing, portraitOverride: drag.portrait)
             let frame = corner.map { geometry.drag(drag.frame, $0, by: delta) }
                 ?? geometry.moved(drag.frame, by: delta)
             if keyboard.frame != frame {

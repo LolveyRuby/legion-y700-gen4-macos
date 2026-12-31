@@ -30,13 +30,26 @@ struct WingGeometry {
         return CGRect(origin:CGPoint(x:x,y:y),size:frame.size)
     }
 
-    func restored(_ prefs: UserDefaults = .standard) -> CGRect {
+    static func value(in prefs: UserDefaults, scope: String, sideKey: String,
+                      commonKey: String, legacyPrefs: UserDefaults = .standard) -> Double? {
+        if let value = prefs.object(forKey: scope + sideKey) as? Double { return value }
+        for page in [Board.digits.rawValue + ".", Board.symbols.rawValue + "."] where scope.hasSuffix("." + page) {
+            let base = String(scope.dropLast(page.count))
+            if let value = prefs.object(forKey: base + sideKey) as? Double { return value }
+        }
+        for key in [sideKey, commonKey] {
+            if let value = prefs.object(forKey: key) as? Double { return value }
+            if let value = legacyPrefs.object(forKey: key) as? Double { return value }
+        }
+        return nil
+    }
+
+    func restored(_ prefs: UserDefaults = .standard, legacyPrefs: UserDefaults = .standard) -> CGRect {
         let old = portrait ? "Portrait" : "Landscape"
         let legacy = old + (right ? "Right" : "Left")
         func read(_ key: String, _ fallback: Double) -> Double {
-            (prefs.object(forKey: prefix+key) as? Double)
-                ?? (prefs.object(forKey: legacy+key) as? Double)
-                ?? (prefs.object(forKey: old+key) as? Double) ?? fallback
+            Self.value(in: prefs, scope: scope, sideKey: legacy + key,
+                       commonKey: old + key, legacyPrefs: legacyPrefs) ?? fallback
         }
         let w = min(maxWidth,max(minWidth,(read("Width",portrait ? 46 : 36)*span/100).rounded()))
         let h = min(maxHeight,max(minHeight,(read("Height",portrait ? 31 : 43)*screen.height/100).rounded()))
