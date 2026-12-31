@@ -18,7 +18,7 @@ cat <<'C'
 #include <sys/types.h>
 typedef int io_service_t;
 typedef struct { io_service_t svc; uint64_t seq; } PowerSleepTask;
-static uint64_t clockMs, readyAt, cancelAt, ackAt;
+static uint64_t clockMs, readyAt, cancelAt, ackAt, loginAt = 250;
 static bool gLoginQuick, owned;
 static uint64_t currentSeq = 4, gLastPowerAckAtMs;
 static int blanks, lockCalls;
@@ -37,7 +37,7 @@ static bool is_seq_still_pending(int svc, uint64_t seq) {
 }
 static bool is_console_at_loginwindow(uid_t *uid) {
   if (uid) *uid = 501;
-  return clockMs >= 250; // Console UID changes before the handoff.
+  return clockMs >= loginAt; // Console UID changes before the handoff.
 }
 #define kPowerKeyAckPath "mock"
 static bool read_shared_file(const char *path, char *buf, size_t size) {
@@ -106,11 +106,15 @@ int main(void) {
   sleep_display_now_legacy((void *)1);
   assert(!blanks && !lockCalls); // no watchdog blank after unresolved ctl
   owned = true;
-  readyAt = clockMs;
+  readyAt = clockMs + 500;
   sleep_display_now_legacy((void *)1);
+  assert(clockMs >= readyAt + 20);
   assert(blanks == 1 && !lockCalls && !gHandoffSeq);
   sleep_display_now_legacy((void *)1);
   assert(blanks == 2 && lockCalls == 1); // independent legacy request
+  loginAt = UINT64_MAX; // ctl success alone cannot establish console readiness.
+  assert(!replay(UINT64_MAX, UINT64_MAX, false, EXIT_SUCCESS) && ctlCalls == 1);
+  loginAt = 250;
   assert(replay(UINT64_MAX, UINT64_MAX, false, EXIT_SUCCESS) && ctlCalls == 1);
   puts("PASS: slow OFFCONSOLE, cancellation, missing ACK and ctl fallback");
 }

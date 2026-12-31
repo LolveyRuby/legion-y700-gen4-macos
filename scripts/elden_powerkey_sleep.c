@@ -456,7 +456,14 @@ static void *sleep_display_now_legacy(void *arg) {
   // ctl or an early UID change must never turn that into an unconditional blank.
   const uint64_t pending = __atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE);
   if (pending) {
-    if (!ack_matches("OFFCONSOLE", pending, NULL)) return NULL;
+    // Give a late completion one ctl verification window. A new press or
+    // wake invalidates this generation. Never synthesize an ACK on timeout.
+    const uint64_t start = now_ms();
+    while (!ack_matches("OFFCONSOLE", pending, NULL)) {
+      if (!current_display_request(gen) || now_ms() - start >= 4000ULL ||
+          __atomic_load_n(&gHandoffSeq, __ATOMIC_ACQUIRE) != pending) return NULL;
+      usleep(50000);
+    }
     usleep(20000);
     if (!current_display_request(gen) || !is_console_at_loginwindow(NULL)) return NULL;
     finish_handoff(pending);
