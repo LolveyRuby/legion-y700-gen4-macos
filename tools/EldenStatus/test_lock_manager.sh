@@ -270,3 +270,6 @@ int main(int argc, char **) {
 CPP
 swiftc -import-objc-header "$tmp/EldenLockSwitch.h" LockWakeState.swift "$tmp/main.swift" -o "$tmp/test_lock_manager"
 "$tmp/test_lock_manager" "$tmp/probe"
+
+# The bridge and session manager must agree on when a handoff completes.
+bash ../EldenPowerKeySleep/test_prelock.sh

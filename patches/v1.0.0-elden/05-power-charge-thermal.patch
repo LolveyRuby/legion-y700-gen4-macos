@@ -752,7 +752,7 @@ index 529767bb..4f226e96 100644
  // Thresholds of the power key (ErhaiButtons measures the press).
  constexpr uint32_t kLongPressMs = 1500;
 +constexpr uint32_t kSleepDeferMinMs = 500;
-+constexpr uint32_t kSleepDeferMaxMs = 6000;
++constexpr uint32_t kSleepDeferMaxMs = 10000;
 +inline uint32_t clampSleepDeferMs(uint32_t ms)
 +{
 +  if (ms == 0) return 0;
@@ -952,7 +952,7 @@ index cc9a0f4..e770125 100644
  // ---------------------------------------------------------------------------------------------------------------- sysctls
  volatile uint32_t gLidArm;
  volatile uint32_t gLpm;                 // machdep.sm8750_policy_lpm
-+volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..6000 ms)
++volatile uint32_t gSleepDeferMs;        // machdep.sm8750_policy_sleep_defer (0=off, 500..10000 ms)
 +volatile uint32_t gSleepAckSeq;         // machdep.sm8750_policy_sleep_ack (root writes seq to trigger sleep)
 +volatile uint32_t gKeyMode;
  IOLock *gStatusLock;
@@ -1418,7 +1418,7 @@ index f47a60fe..0b0d095b 100644
                      else CHECK(k == Key::sleep && str(out) == "root:kIOPMSleepNow");
                      Actions longPress;
                      CHECK(e.powerKey(in, 1500, longPress, &why) == Key::passThrough && longPress.n == 0);
-@@ -695,8 +698,132 @@ static void wakeDates()
+@@ -695,8 +698,145 @@ static void wakeDates()
    CHECK(wakeSecond(0, 0, 0, 0, 0, 0) == 0);
  }
 
@@ -1542,6 +1542,19 @@ index f47a60fe..0b0d095b 100644
 +    const char *why = "";
 +    CHECK(e.powerKey(in, 90, missingBridge, &why, 20000) == Key::sleep);
 +    CHECK(str(missingBridge) == "displaySleep");
++    // #110: slow FUS must survive the old bridge, watchdog and clamp deadlines.
++    in.sleepDeferMs = 10000;
++    run(e, in, 29000);  // Settle the preceding sleepOn change.
++    CHECK(press(30000) == Key::sleep);
++    for (uint64_t delay : {4700u, 5000u, 6000u, 7400u}) {
++      CHECK(!e.step(in, 30000 + delay).n);
++      CHECK(e.deferPendingSeq() == in.publishedSleepSeq);
++    }
++    CHECK(str(e.step(in, 38000, in.publishedSleepSeq)) == (mode == 1 ? "displaySleep" : ""));
++    CHECK(!e.deferPendingSeq());
++    CHECK(press(41000) == Key::sleep);
++    CHECK(!e.step(in, 50999).n);
++    CHECK(str(e.step(in, 51000)) == "displaySleep");
 +  }
 +}
 +
@@ -1551,7 +1564,7 @@ index f47a60fe..0b0d095b 100644
    table();
    coverOnBattery();
    coverRecovery();
-@@ -714,10 +841,106 @@ int main()
+@@ -714,10 +854,106 @@ int main()
    parse();
    resolve();
    wakeDates();

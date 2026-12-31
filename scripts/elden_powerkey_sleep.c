@@ -3,8 +3,8 @@
 //
 // Two paths supported cleanly via Sm8750Policy IOService interest notifications (<1 ms wakeup, 0% idle CPU):
 //   1. sm8750-sleep=1 (active s2idle state=3 baseline):
-//      - Registers machdep.sm8750_policy_sleep_defer = 5000 ms (cleared to 0 on exit) so Sm8750Policy
-//        defers kIOPMSleepNow on short power-key presses while the screen is awake (with a 5 s kernel
+//      - Registers machdep.sm8750_policy_sleep_defer = 10000 ms (cleared to 0 on exit) so Sm8750Policy
+//        defers kIOPMSleepNow on short power-key presses while the screen is awake (with a bounded kernel
 //        watchdog fallback so the power key can never stop working if userspace hangs).
 //      - When sm8750-policy-power-sleep-seq increments:
 //          * If EldenUnlock AuthDB is OFF:
@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <notify.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -58,7 +59,9 @@
 
 extern char **environ;
 
-#define kDeferWatchdogMs       5000
+// Slow login sessions can take >7 s (#110). Older kernels clamp this to 6000.
+// This is a failure bound, not a delay on the normal OFFCONSOLE path.
+#define kDeferWatchdogMs       10000
 #define kUnlockSockPath        "/var/run/org.elden.unlock.sock"
 #define kLockOnSleepFlagPath   "/Users/Shared/elden-lock-on-sleep"
 #define kPowerKeyReqPath       "/Users/Shared/elden-powerkey-req"
@@ -86,7 +89,6 @@ static volatile sig_atomic_t gStopping = 0;
 static volatile uint64_t gLatestPowerSeq = 0;
 static volatile uint64_t gWakeRescueGen = 0;
 static volatile uint64_t gLastPowerAckAtMs = 0;
-static volatile bool gLastPowerAckReadyForDisplaySleep = false;
 // A new desktop prelock publishes the preference for subsequent presses at loginwindow.
 static bool gLoginQuick = false;
 static CFRunLoopRef gMainRunLoop = NULL;
@@ -119,13 +121,8 @@ static void ack_kernel_sleep(uint64_t seq) {
   // With lock-only selected, the watchdog blanks the display if the handoff failed.
   if (key_mode() == 2 && !is_console_at_loginwindow(NULL)) return;
   int v = (int)(seq & 0x7fffffffULL);
-  (void)write_sysctl_int("machdep.sm8750_policy_sleep_ack", v);
-}
-
-static void ack_kernel_sleep_with_state(uint64_t seq, bool readyForDisplaySleep) {
-  __atomic_store_n(&gLastPowerAckReadyForDisplaySleep, readyForDisplaySleep, __ATOMIC_RELEASE);
   __atomic_store_n(&gLastPowerAckAtMs, now_ms(), __ATOMIC_RELEASE);
-  ack_kernel_sleep(seq);
+  (void)write_sysctl_int("machdep.sm8750_policy_sleep_ack", v);
 }
 
 static void on_exit_signal(int sig) {
@@ -331,7 +328,7 @@ static bool display_sleep_now(void) {
 
 // Preserve the kernel's cancellable pending sequence while the panel is off.
 // A second press clears that sequence and wakes the display. A stale worker
-// must never put a later session to sleep. The 5 s kernel watchdog stays armed.
+// must never put a later session to sleep. The kernel watchdog stays armed.
 static void quick_wake_window(io_service_t svc, uint64_t seq, uint64_t start) {
   if (key_mode() != 0) return;
   if (now_ms() - start >= 3900 || !is_seq_still_pending(svc, seq)) return;
@@ -368,7 +365,7 @@ static void *power_sleep_worker(void *arg) {
       quick_wake_window(svc, mySeq, t0);
     }
     if (is_seq_still_pending(svc, mySeq)) {
-      ack_kernel_sleep_with_state(mySeq, true);
+      ack_kernel_sleep(mySeq);
     }
     IOObjectRelease(svc);
     return NULL;
@@ -385,67 +382,50 @@ static void *power_sleep_worker(void *arg) {
   write_shared_file(kPowerKeyAckPath, "");
   (void)notify_post(kNotifyPrelock);
 
-  bool eldenStatusAcked = false;
+  // PRELOCK only transfers ownership. The console UID can flip before
+  // WindowServer finishes switching, so neither UID nor elapsed time is an
+  // OFFCONSOLE substitute. The kernel owns the sole fail-safe deadline.
+  bool owned = false;
   uint64_t nextFallback = 300;
-  while (now_ms() - t0 < 3600ULL) {
+  while (now_ms() - t0 < kDeferWatchdogMs) {
     if (!is_seq_still_pending(svc, mySeq)) {
       notify_cancel_if_latest(mySeq);
-      IOObjectRelease(svc);
-      return NULL;
-    }
-    bool reuseQuick = false;
-    if (ack_matches("PRELOCK", mySeq, &reuseQuick) || ack_matches("OFFCONSOLE", mySeq, &reuseQuick)) {
-      if (is_seq_still_pending(svc, mySeq)) __atomic_store_n(&gLoginQuick, reuseQuick, __ATOMIC_RELEASE);
-      eldenStatusAcked = true;
       break;
-    }
-    // Check late ownership acknowledgments between retries. Leave room for
-    // ctl's three-second verification before the five-second watchdog.
-    uint64_t elapsed = now_ms() - t0;
-    if (elapsed >= nextFallback && elapsed < 1500 && is_seq_still_pending(svc, mySeq)) {
-      int result = spawn_unlock_ctl_in_session(desktopUid, "lock");
-      nextFallback = result == EX_TEMPFAIL ? now_ms() - t0 + 200 : UINT64_MAX;
-    }
-    usleep(20000);
-  }
-
-  if (!eldenStatusAcked) {
-    if (is_seq_still_pending(svc, mySeq)) {
-      ack_kernel_sleep_with_state(mySeq, is_console_at_loginwindow(NULL));
-    }
-    IOObjectRelease(svc);
-    return NULL;
-  }
-
-  // Primary path: wait specifically for EldenStatus's "OFFCONSOLE <mySeq>" (fired inside
-  // NSWorkspace.sessionDidResignActiveNotification AFTER EldenUnlockPlugin UI SHOWN & FUSServer
-  // sessionWentOffConsole). Bounded strictly under the 5000 ms kernel watchdog.
-  while (now_ms() - t0 < 4700ULL) {
-    if (!is_seq_still_pending(svc, mySeq)) {
-      notify_cancel_if_latest(mySeq);
-      IOObjectRelease(svc);
-      return NULL;
     }
     bool quick = false;
     if (ack_matches("OFFCONSOLE", mySeq, &quick)) {
-      if (is_seq_still_pending(svc, mySeq)) __atomic_store_n(&gLoginQuick, quick, __ATOMIC_RELEASE);
-      // Brief 20 ms settle after sessionWentOffConsole (EldenUnlockPlugin UI SHOWN already completed ~100 ms earlier).
-      usleep(20000);
+      usleep(20000);  // Let the session transition settle, then recheck cancellation.
+      if (!is_seq_still_pending(svc, mySeq)) {
+        notify_cancel_if_latest(mySeq);
+        break;
+      }
+      __atomic_store_n(&gLoginQuick, quick, __ATOMIC_RELEASE);
       if (quick) quick_wake_window(svc, mySeq, t0);
       if (is_seq_still_pending(svc, mySeq)) {
-        ack_kernel_sleep_with_state(mySeq, true);
+        os_log_info(OS_LOG_DEFAULT, "power-key seq=%llu OFFCONSOLE after %llu ms", mySeq, now_ms() - t0);
+        ack_kernel_sleep(mySeq);
       } else {
         notify_cancel_if_latest(mySeq);
       }
-      IOObjectRelease(svc);
-      return NULL;
+      break;
+    }
+    if (!owned && ack_matches("PRELOCK", mySeq, NULL)) {
+      owned = true;
+      os_log_info(OS_LOG_DEFAULT, "power-key seq=%llu PRELOCK after %llu ms", mySeq, now_ms() - t0);
+    }
+    // ctl checks kCGSessionOnConsoleKey in the original Aqua session.
+    // EX_TEMPFAIL can mean an unresolved submission, not just gate contention.
+    const uint64_t elapsed = now_ms() - t0;
+    if (!owned && elapsed >= nextFallback && elapsed < 1500 && is_seq_still_pending(svc, mySeq)) {
+      const int result = spawn_unlock_ctl_in_session(desktopUid, "lock");
+      if (result == EXIT_SUCCESS && is_console_at_loginwindow(NULL) &&
+          !ack_matches("PRELOCK", mySeq, NULL) && is_seq_still_pending(svc, mySeq)) {
+        ack_kernel_sleep(mySeq);
+        break;
+      }
+      nextFallback = result == EX_TEMPFAIL ? now_ms() - t0 + 200 : UINT64_MAX;
     }
     usleep(15000);
-  }
-
-  // Safety fallback if OFFCONSOLE did not arrive within 4.7 s: still allow sleep.
-  if (is_seq_still_pending(svc, mySeq)) {
-    ack_kernel_sleep_with_state(mySeq, is_console_at_loginwindow(NULL));
   }
   IOObjectRelease(svc);
   return NULL;
@@ -455,26 +435,9 @@ static void *sleep_display_now_legacy(void *arg) {
   const uint64_t gen = (uint64_t)(uintptr_t)arg;
   const uint64_t lastAck = __atomic_load_n(&gLastPowerAckAtMs, __ATOMIC_ACQUIRE);
   const bool fromPowerAck = (lastAck != 0) && (now_ms() - lastAck < 2500ULL);
-  if (fromPowerAck) {
-    // Under key_mode=1 (keep-running / display-only), power_sleep_worker ALREADY coordinated pre-lock.
-    // Never run a duplicate 4 s request_display_lock loop, and never fire pmset displaysleepnow mid-FUS
-    // (which wedges WindowServer into a permanent double-off-console black screen on macOS 27.3).
-    bool ready = __atomic_load_n(&gLastPowerAckReadyForDisplaySleep, __ATOMIC_ACQUIRE) ||
-                 is_console_at_loginwindow(NULL);
-    const uint64_t waitStart = now_ms();
-    while (!ready && current_display_request(gen) && now_ms() - waitStart < 800ULL) {
-      usleep(40000);
-      ready = is_console_at_loginwindow(NULL);
-    }
-    if (!ready) {
-      // Console is still mid-FUS after timeout: cancel curtain instead of wedging WindowServer black.
-      (void)notify_post(kNotifyCancel);
-      return NULL;
-    }
-    if (current_display_request(gen)) (void)display_sleep_now();
-    return NULL;
-  }
-  if (request_display_lock(gen, "lock")) usleep(120000);
+  // A completed power-key handoff (including a USB/DP downgrade) already
+  // coordinated the lock. Only independent legacy requests need to start one.
+  if (!fromPowerAck && request_display_lock(gen, "lock")) usleep(120000);
   if (current_display_request(gen)) (void)display_sleep_now();
   return NULL;
 }
@@ -503,11 +466,9 @@ static void check_and_fire(BridgeState *st) {
         if (pthread_create(&th, &attr, power_sleep_worker, task) != 0) {
           IOObjectRelease(st->svc);
           free(task);
-          ack_kernel_sleep(pseq);
+          // No worker: leave the kernel watchdog armed, never fake a handoff.
         }
         pthread_attr_destroy(&attr);
-      } else {
-        ack_kernel_sleep(pseq);
       }
     }
   }

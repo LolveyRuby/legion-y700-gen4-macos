@@ -4050,7 +4050,7 @@ final class StatusPopoverController: NSViewController {
 //    traps WindowServer's layer=2147483646 black sleep shield on the desktop or freezes
 //    FUSServer mid-switch into s2idle (waking to desktop for ~9 s before jumping to lockscreen).
 // 2. Power-key press (Plan A): elden-powerkey-sleep holds Sm8750Policy kIOPMSleepNow via a
-//    5 s kernel watchdog and posts Darwin "org.elden.powerkey.prelock". We immediately invoke
+//    10 s kernel watchdog and posts Darwin "org.elden.powerkey.prelock". We immediately invoke
 //    SACSwitchToLoginWindow() while awake so macOS smoothly transitions to the Liquid Glass
 //    EldenUnlock lockscreen, then write "OFFCONSOLE <seq>" inside sessionDidResignActiveNotification
 //    (exact FUSServer sessionWentOffConsole completion) so kernel proceeds cleanly into s2idle state=3.
@@ -4684,7 +4684,9 @@ final class EldenLockManager: NSObject {
             }
         }
         hudTimeoutWork = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.2, execute: timeout)
+        // Keep the sequence alive through the bridge watchdog (#110). A normal
+        // resignation or power-key cancellation tears down the HUD earlier.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.2, execute: timeout)
     }
 
     private func dismissLockingHud(animated: Bool = false) {
